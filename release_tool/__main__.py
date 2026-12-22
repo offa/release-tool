@@ -26,7 +26,7 @@ from release_tool.release_cycle import (
     CommitAndTagStep,
     PreconditionStep,
     ReleaseCycle,
-    SetNextVersion,
+    SetNextVersionStep,
     Step,
     UpdateVersionStep,
 )
@@ -73,7 +73,7 @@ def main() -> None:
         ]
 
         if args.next_version:
-            steps.append(SetNextVersion(args.next_version))
+            steps.append(SetNextVersionStep(args.next_version))
 
         cycle = ReleaseCycle.from_path(args.path, steps)
         cycle.create_release(new_version)
