@@ -16,12 +16,13 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import abc
-import os
-import re
+from pathlib import Path
 
 import git
 
 from release_tool.cmake import CMakeProject
+from release_tool.project import Project, validate_version
+from release_tool.pyproject import PythonProject
 from release_tool.release_exception import ReleaseException
 
 
@@ -33,32 +34,39 @@ class ConditionFailedException(ReleaseException):
     pass
 
 
-def _config_path(proj: CMakeProject, repo: git.Repo) -> str:
-    return os.path.relpath(proj.config_file, repo.working_dir)
+_PROJECT_TYPES: tuple[tuple[str, type[Project]], ...] = (
+    (CMakeProject.PROJECT_CONFIG, CMakeProject),
+    (PythonProject.PROJECT_CONFIG, PythonProject),
+)
+
+
+def _version_paths(proj: Project, repo: git.Repo) -> list[str]:
+    working_dir = Path(repo.working_dir)
+    return [
+        Path(path).relative_to(working_dir).as_posix() for path in proj.version_files
+    ]
+
+
+def _commit_changes(proj: Project, repo: git.Repo, message: str) -> None:
+    repo.index.add(_version_paths(proj, repo))
+    repo.index.commit(message)
 
 
 class Step(abc.ABC):
     @abc.abstractmethod
-    def execute(self, proj: CMakeProject, repo: git.Repo, new_version: str) -> None:
+    def execute(self, proj: Project, repo: git.Repo, new_version: str) -> None:
         raise NotImplementedError
 
 
-_RELEASE_VERSION_RE = re.compile(r"^[0-9][A-Za-z0-9.+-]*$")
-
-
-def _is_valid_version(version: str) -> bool:
-    return _RELEASE_VERSION_RE.match(version) is not None
-
-
 def _check_version(value: str, label: str) -> None:
-    if not _is_valid_version(value):
-        raise ConditionFailedException(
-            f"Invalid {label} '{value}': expected a version like '1.2.3' or '1.2.3-dev'"
-        )
+    try:
+        validate_version(value, label)
+    except ValueError as ex:
+        raise ConditionFailedException(str(ex)) from ex
 
 
 class PreconditionStep(Step):
-    def execute(self, proj: CMakeProject, repo: git.Repo, new_version: str) -> None:
+    def execute(self, proj: Project, repo: git.Repo, new_version: str) -> None:
         _check_version(new_version, "version")
         if repo.is_dirty():
             raise ConditionFailedException("The project contains uncommited changes")
@@ -67,7 +75,7 @@ class PreconditionStep(Step):
 
 
 class UpdateVersionStep(Step):
-    def execute(self, proj: CMakeProject, repo: git.Repo, new_version: str) -> None:
+    def execute(self, proj: Project, repo: git.Repo, new_version: str) -> None:
         proj.set_new_version(new_version)
 
 
@@ -75,38 +83,53 @@ class CommitAndTagStep(Step):
     def __init__(self, message: str | None = None) -> None:
         self.__message = message if message else "Release v$v"
 
-    def execute(self, proj: CMakeProject, repo: git.Repo, new_version: str) -> None:
+    def execute(self, proj: Project, repo: git.Repo, new_version: str) -> None:
         commit_message = self.__message.replace("$v", new_version)
-        repo.index.add([_config_path(proj, repo)])
-        repo.index.commit(commit_message)
+        _commit_changes(proj, repo, commit_message)
         repo.create_tag(f"v{new_version}", message=commit_message)
 
 
-class SetNextVersion(Step):
+class SetNextVersionStep(Step):
     def __init__(self, next_version: str) -> None:
         _check_version(next_version, "next version")
         self.__next_version = next_version
 
-    def execute(self, proj: CMakeProject, repo: git.Repo, new_version: str) -> None:
+    def execute(self, proj: Project, repo: git.Repo, new_version: str) -> None:
         proj.set_new_version(self.__next_version)
-        repo.index.add([_config_path(proj, repo)])
-        repo.index.commit("Prepare next iteration")
+        _commit_changes(proj, repo, "Prepare next iteration")
+
+
+# Backwards-compatible alias for the pre-existing class name.
+SetNextVersion = SetNextVersionStep  # pylint: disable=invalid-name
 
 
 class ReleaseCycle:
-    def __init__(self, proj: CMakeProject, repo: git.Repo, steps: list[Step]) -> None:
+    def __init__(self, proj: Project, repo: git.Repo, steps: list[Step]) -> None:
         self.__proj = proj
         self.__repo = repo
         self.__steps = steps
 
     @classmethod
     def from_path(cls, path: str, steps: list[Step]) -> "ReleaseCycle":
-        repo = git.Repo(path)
+        project_dir = Path(path)
+        matches = [
+            (config_file, project_cls)
+            for config_file, project_cls in _PROJECT_TYPES
+            if (project_dir / config_file).is_file()
+        ]
 
-        if os.path.isfile(os.path.join(path, CMakeProject.PROJECT_CONFIG)):
-            proj = CMakeProject(path)
-            return cls(proj, repo, steps)
-        raise UnsupportedProjectException(f"no supported project found at '{path}'")
+        if not matches:
+            raise UnsupportedProjectException(f"no supported project found at '{path}'")
+        if len(matches) > 1:
+            names = ", ".join(f"'{name}'" for name, _ in matches)
+            raise UnsupportedProjectException(
+                f"multiple supported project files found at '{path}': "
+                f"{names}; remove or relocate one of them"
+            )
+
+        _, project_cls = matches[0]
+        repo = git.Repo(path)
+        return cls(project_cls(path), repo, steps)
 
     def number_of_steps(self) -> int:
         return len(self.__steps)
@@ -116,7 +139,7 @@ class ReleaseCycle:
         return self.__repo
 
     @property
-    def project(self) -> CMakeProject:
+    def project(self) -> Project:
         return self.__proj
 
     def create_release(self, new_version: str) -> None:

@@ -7,7 +7,9 @@ license = {file = "LICENSE"}
 readme = "README.md"
 requires-python = ">= 3.11"
 dependencies = [
-    "GitPython>=3.2.1,<4"
+    "GitPython>=3.2.1,<4",
+    "asttokens>=2.4,<4",
+    "tomlkit>=0.15.3,<1"
 ]
 keywords = ["project", "release", "cmake", "git"]
 classifiers = [
