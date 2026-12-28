@@ -15,36 +15,30 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-import os
 import re
+from pathlib import Path
+
+from release_tool.file_utils import load_file
+from release_tool.project import Project
 
 
-class CMakeProject:
+class CMakeProject(Project):
     __PATTERN = r"project\s*\((.+?)\)"
     PROJECT_CONFIG = "CMakeLists.txt"
 
-    def __init__(self, proj_dir: str) -> None:
-        self.__proj_dir = proj_dir
+    def __init__(self, proj_dir: str | Path) -> None:
+        super().__init__(proj_dir)
         project_args = self.__parse_project_arguments(
-            _load_file(self.__proj_dir, self.PROJECT_CONFIG)
+            load_file(self._project_path(self.PROJECT_CONFIG))
         )
         self.__name = project_args[0].strip()
-        self.__version = project_args[_index_of_version_value(project_args)].strip()
+        self._version = project_args[_index_of_version_value(project_args)].strip()
 
     @property
     def name(self) -> str:
         return self.__name
 
-    @property
-    def version(self) -> str:
-        return self.__version
-
-    @property
-    def config_file(self) -> str:
-        return os.path.abspath(os.path.join(self.__proj_dir, self.PROJECT_CONFIG))
-
-    def set_new_version(self, new_version: str) -> None:
-        content = _load_file(self.__proj_dir, self.PROJECT_CONFIG)
+    def _replace_version(self, content: str, new_version: str) -> str:
         match = re.search(self.__PATTERN, content, re.DOTALL)
         if match is None:
             raise ValueError(f"Invalid project(...): '{content}'")
@@ -52,12 +46,10 @@ class CMakeProject:
         project_args = match.group(1).split(" ")
         idx = _index_of_version_value(project_args)
         project_args[idx] = _replace_version_value(project_args[idx], new_version)
-        self.__version = new_version
 
-        result = (
+        return (
             content[: match.start(1)] + " ".join(project_args) + content[match.end(1) :]
         )
-        _write_file(self.__proj_dir, self.PROJECT_CONFIG, result)
 
     def __parse_project_arguments(self, input_string: str) -> list[str]:
         match = re.search(self.__PATTERN, input_string, re.DOTALL)
@@ -92,13 +84,3 @@ def _replace_version_value(token: str, new_version: str) -> str:
     return re.sub(
         r"^(\s*)\S+", lambda _match: _match.group(1) + new_version, token, count=1
     )
-
-
-def _load_file(path: str, filename: str) -> str:
-    with open(os.path.join(path, filename), "r", encoding="utf-8") as file:
-        return file.read()
-
-
-def _write_file(path: str, filename: str, content: str) -> None:
-    with open(os.path.join(path, filename), "w", encoding="utf-8") as file:
-        file.write(content)

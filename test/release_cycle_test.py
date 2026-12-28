@@ -15,44 +15,77 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, Mock, call, patch
 
 import git
 
 from release_tool.cmake import CMakeProject
+from release_tool.pyproject import PythonProject
 from release_tool.release_cycle import (
     CommitAndTagStep,
     ConditionFailedException,
     PreconditionStep,
     ReleaseCycle,
-    SetNextVersion,
+    SetNextVersionStep,
     UnsupportedProjectException,
     UpdateVersionStep,
 )
 
+from .helpers import write_file
+
+CMAKE_CONTENT = "project(TestProj VERSION 1.2.3)\n"
+PYPROJECT_CONTENT = '[project]\nname = "TestProj"\nversion = "1.2.3"\n'
+
 
 class TestReleaseCycle(unittest.TestCase):
-    @patch("os.path.isfile", return_value=True)
-    def test_project_and_repository_from_path(self, mock) -> None:
-        with (
-            patch.object(git.Repo, "__init__", lambda p0, p1: None),
-            patch.object(CMakeProject, "__init__", lambda p0, p1: None),
-        ):
-            cycle = ReleaseCycle.from_path("/tmp/cmake_project", [MagicMock()])
-            mock.assert_called_once_with("/tmp/cmake_project/CMakeLists.txt")
-            self.assertIsInstance(cycle.project, CMakeProject)
-            self.assertIsInstance(cycle.repository, git.Repo)
-            self.assertEqual(1, cycle.number_of_steps())
+    def test_project_and_repository_from_path(self) -> None:
+        with tempfile.TemporaryDirectory() as proj_dir:
+            write_file(Path(proj_dir) / "CMakeLists.txt", CMAKE_CONTENT)
+            with patch.object(git.Repo, "__init__", lambda p0, p1: None):
+                cycle = ReleaseCycle.from_path(proj_dir, [MagicMock()])
 
-    @patch("os.path.isfile", return_value=False)
-    def test_from_path_throws_if_no_project_file(self, mock) -> None:
-        with (
-            patch.object(git.Repo, "__init__", lambda p0, p1: None),
-            self.assertRaises(UnsupportedProjectException),
-        ):
-            ReleaseCycle.from_path("/tmp/cmake_project", [MagicMock()])
-        mock.assert_called_once_with("/tmp/cmake_project/CMakeLists.txt")
+        self.assertIsInstance(cycle.project, CMakeProject)
+        self.assertEqual(cycle.project.name, "TestProj")
+        self.assertIsInstance(cycle.repository, git.Repo)
+        self.assertEqual(1, cycle.number_of_steps())
+
+    def test_python_project_and_repository_from_path(self) -> None:
+        with tempfile.TemporaryDirectory() as proj_dir:
+            write_file(Path(proj_dir) / "pyproject.toml", PYPROJECT_CONTENT)
+            with patch.object(git.Repo, "__init__", lambda p0, p1: None):
+                cycle = ReleaseCycle.from_path(proj_dir, [MagicMock()])
+
+        self.assertIsInstance(cycle.project, PythonProject)
+        self.assertEqual(cycle.project.name, "TestProj")
+        self.assertIsInstance(cycle.repository, git.Repo)
+        self.assertEqual(1, cycle.number_of_steps())
+
+    def test_from_path_throws_if_no_project_file(self) -> None:
+        with tempfile.TemporaryDirectory() as proj_dir:
+            with (
+                patch("release_tool.release_cycle.git.Repo") as mock_repo,
+                self.assertRaises(UnsupportedProjectException),
+            ):
+                ReleaseCycle.from_path(proj_dir, [MagicMock()])
+            mock_repo.assert_not_called()
+
+    def test_from_path_throws_if_multiple_project_files(self) -> None:
+        with tempfile.TemporaryDirectory() as proj_dir:
+            write_file(Path(proj_dir) / "CMakeLists.txt", CMAKE_CONTENT)
+            write_file(Path(proj_dir) / "pyproject.toml", PYPROJECT_CONTENT)
+            with (
+                patch("release_tool.release_cycle.git.Repo") as mock_repo,
+                self.assertRaises(UnsupportedProjectException) as context,
+            ):
+                ReleaseCycle.from_path(proj_dir, [MagicMock()])
+            mock_repo.assert_not_called()
+
+        self.assertIn("multiple supported project files", str(context.exception))
+        self.assertIn("CMakeLists.txt", str(context.exception))
+        self.assertIn("pyproject.toml", str(context.exception))
 
     def test_step_executed(self) -> None:
         proj, repo = _create_mocks("0.1.0")
@@ -134,8 +167,10 @@ class TestPreconditionStep(unittest.TestCase):
         repo.is_dirty = MagicMock(return_value=False)
 
         step = PreconditionStep()
-        with self.assertRaises(ConditionFailedException):
+        with self.assertRaises(ConditionFailedException) as context:
             step.execute(proj, repo, "not-a-version")
+
+        self.assertIn("Invalid version", str(context.exception))
 
     def test_fails_if_version_has_a_v_prefix(self) -> None:
         proj, repo = _create_mocks("0.1.2")
@@ -215,7 +250,7 @@ class TestCommitAndTagStep(unittest.TestCase):
 
     def test_commits_config_of_subdirectory_project(self) -> None:
         proj, repo = _create_mocks("1.2.3")
-        proj.config_file = "/repo/example/project/CMakeLists.txt"
+        proj.version_files = [Path("/repo/example/project/CMakeLists.txt")]
         repo.working_dir = "/repo"
 
         step = CommitAndTagStep()
@@ -223,22 +258,54 @@ class TestCommitAndTagStep(unittest.TestCase):
 
         repo.index.add.assert_called_once_with(["example/project/CMakeLists.txt"])
 
+    def test_commits_all_version_files(self) -> None:
+        proj, repo = _create_mocks("1.2.3")
+        proj.version_files = [
+            Path("/repo/example/project/pyproject.toml"),
+            Path("/repo/example/project/pkg/version.py"),
+        ]
+        repo.working_dir = "/repo"
 
-class TestSetNextVersion(unittest.TestCase):
+        step = CommitAndTagStep()
+        step.execute(proj, repo, "1.2.3")
+
+        repo.index.add.assert_called_once_with(
+            ["example/project/pyproject.toml", "example/project/pkg/version.py"]
+        )
+
+
+class TestSetNextVersionStep(unittest.TestCase):
     def test_sets_next_version_with_commit(self) -> None:
         proj, repo = _create_mocks("0.0.1")
         _set_config_paths(proj, repo)
 
-        step = SetNextVersion("0.2.0")
+        step = SetNextVersionStep("0.2.0")
         step.execute(proj, repo, "0.1.3")
 
         proj.set_new_version.assert_called_once_with("0.2.0")
         repo.index.add.assert_called_once_with(["CMakeLists.txt"])
         repo.index.commit.assert_called_once_with("Prepare next iteration")
 
+    def test_sets_next_version_stages_all_version_files(self) -> None:
+        proj, repo = _create_mocks("0.0.1")
+        proj.version_files = [
+            Path("/repo/pyproject.toml"),
+            Path("/repo/pkg/version.py"),
+        ]
+        repo.working_dir = "/repo"
+
+        step = SetNextVersionStep("0.2.0")
+        step.execute(proj, repo, "0.1.3")
+
+        proj.set_new_version.assert_called_once_with("0.2.0")
+        repo.index.add.assert_called_once_with(["pyproject.toml", "pkg/version.py"])
+        repo.index.commit.assert_called_once_with("Prepare next iteration")
+
     def test_raises_if_next_version_format_is_invalid(self) -> None:
-        with self.assertRaises(ConditionFailedException):
-            SetNextVersion("v0.2.0")
+        with self.assertRaises(ConditionFailedException) as context:
+            SetNextVersionStep("v0.2.0")
+
+        self.assertIn("Invalid next version", str(context.exception))
 
 
 def _create_mocks(version: str) -> tuple[MagicMock, MagicMock]:
@@ -249,5 +316,5 @@ def _create_mocks(version: str) -> tuple[MagicMock, MagicMock]:
 
 
 def _set_config_paths(proj: MagicMock, repo: MagicMock) -> None:
-    proj.config_file = "/repo/CMakeLists.txt"
+    proj.version_files = [Path("/repo/CMakeLists.txt")]
     repo.working_dir = "/repo"

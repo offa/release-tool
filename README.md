@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/license-GPLv3-yellow.svg)](LICENSE)
 ![Python 3.11](https://img.shields.io/badge/python-3.11-green.svg)
 
-Tool to create project releases of CMake-based projects.
+Tool to create project releases of CMake- and Python-based projects.
 
 The release process involves these steps:
 
@@ -15,6 +15,13 @@ The release process involves these steps:
     1. Commit version change
     1. Tag new version
 1. *(Optional)* Set next version
+
+## Supported projects
+
+- CMake projects using `CMakeLists.txt`
+- Python projects using `pyproject.toml`, with either a direct
+  `[project] version` entry or a setuptools dynamic version configured via
+  `[tool.setuptools.dynamic] version = {attr = "module.attribute"}`
 
 ## Usage
 
