@@ -18,3 +18,20 @@
 
 class ReleaseException(Exception):
     pass
+
+
+class ReleaseStepException(ReleaseException):
+    """Report a failed release phase and the phases already completed."""
+
+    def __init__(
+        self, failed_phase: str, completed_phases: tuple[str, ...], cause: Exception
+    ) -> None:
+        self.failed_phase = failed_phase
+        self.completed_phases = completed_phases
+        completed = ", ".join(completed_phases) if completed_phases else "none"
+        cause_text = str(cause).rstrip(".") or type(cause).__name__
+        super().__init__(
+            f"Release failed during phase '{failed_phase}' "
+            f"(completed phases: {completed}): {cause_text}. "
+            "No automatic rollback was attempted."
+        )

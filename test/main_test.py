@@ -25,6 +25,7 @@ import git
 
 from release_tool import __main__
 from release_tool.release_cycle import ConditionFailedException
+from release_tool.release_exception import ReleaseStepException
 
 
 class TestMainErrorHandling(unittest.TestCase):
@@ -52,6 +53,17 @@ class TestMainErrorHandling(unittest.TestCase):
         )
 
         self.assertTrue(output.startswith("ERROR:"))
+
+    def test_release_step_exception_reports_phase_context(self) -> None:
+        output = self._run_main_with_error(
+            ReleaseStepException(
+                "commit and tag", ("precondition",), OSError("tag failed")
+            )
+        )
+
+        self.assertIn("phase 'commit and tag'", output)
+        self.assertIn("completed phases: precondition", output)
+        self.assertIn("tag failed", output)
 
     def _run_main_with_error(self, error: Exception) -> str:
         with (
