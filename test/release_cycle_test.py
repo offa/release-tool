@@ -179,7 +179,11 @@ class TestReleaseCycle(unittest.TestCase):
         existing_tag = Mock()
         existing_tag.name = "v0.1.3"
         repo.tags = [existing_tag]
-        steps = [PreconditionStep(), UpdateVersionStep(), CommitAndTagStep()]
+        steps: list[Step] = [
+            PreconditionStep(),
+            UpdateVersionStep(),
+            CommitAndTagStep(),
+        ]
 
         cycle = ReleaseCycle(proj, repo, steps)
 
@@ -201,7 +205,11 @@ class TestReleaseCycle(unittest.TestCase):
         repo.tags = []
         _set_config_paths(proj, repo)
         repo.create_tag.side_effect = git.GitCommandError("tag", 128)
-        steps = [PreconditionStep(), UpdateVersionStep(), CommitAndTagStep()]
+        steps: list[Step] = [
+            PreconditionStep(),
+            UpdateVersionStep(),
+            CommitAndTagStep(),
+        ]
 
         cycle = ReleaseCycle(proj, repo, steps)
 
