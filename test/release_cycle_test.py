@@ -29,10 +29,13 @@ from release_tool.release_cycle import (
     ConditionFailedException,
     PreconditionStep,
     ReleaseCycle,
+    ReleaseStepException,
     SetNextVersionStep,
+    Step,
     UnsupportedProjectException,
     UpdateVersionStep,
 )
+from release_tool.release_exception import ReleaseException
 
 from .helpers import write_file
 
@@ -130,6 +133,101 @@ class TestReleaseCycle(unittest.TestCase):
         self.assertEqual(1, step.execute.call_count)
         step.execute.assert_called_once_with(proj, repo, "0.3.4")
 
+    def test_create_release_reports_failed_phase_and_completed_phases(self) -> None:
+        proj, repo = _create_mocks("0.1.0")
+        first = _NamedStep("first")
+        error = OSError("disk full")
+        second = _NamedStep("second", error)
+
+        cycle = ReleaseCycle(proj, repo, [first, second])
+
+        with self.assertRaises(ReleaseStepException) as context:
+            cycle.create_release("0.2.0")
+
+        exception = context.exception
+        self.assertEqual(exception.failed_phase, "second")
+        self.assertEqual(exception.completed_phases, ("first",))
+        self.assertIn("completed phases: first", str(exception))
+        self.assertIn("disk full", str(exception))
+        self.assertIn("No automatic rollback was attempted", str(exception))
+        self.assertIsInstance(exception.__cause__, OSError)
+
+    def test_create_release_reports_no_completed_phases_for_first_failure(self) -> None:
+        proj, repo = _create_mocks("0.1.0")
+        step = _NamedStep("precondition", ValueError("failed"))
+
+        cycle = ReleaseCycle(proj, repo, [step])
+
+        with self.assertRaises(ReleaseStepException) as context:
+            cycle.create_release("0.2.0")
+
+        self.assertEqual(context.exception.completed_phases, ())
+        self.assertIn("completed phases: none", str(context.exception))
+
+    def test_create_release_does_not_wrap_unexpected_programming_errors(self) -> None:
+        proj, repo = _create_mocks("0.1.0")
+        step = _NamedStep("broken", AttributeError("programming error"))
+
+        cycle = ReleaseCycle(proj, repo, [step])
+
+        with self.assertRaises(AttributeError):
+            cycle.create_release("0.2.0")
+
+    def test_duplicate_tag_preflight_prevents_all_steps(self) -> None:
+        proj, repo = _create_mocks("0.1.2")
+        repo.is_dirty = MagicMock(return_value=False)
+        existing_tag = Mock()
+        existing_tag.name = "v0.1.3"
+        repo.tags = [existing_tag]
+        steps: list[Step] = [
+            PreconditionStep(),
+            UpdateVersionStep(),
+            CommitAndTagStep(),
+        ]
+
+        cycle = ReleaseCycle(proj, repo, steps)
+
+        with self.assertRaises(ReleaseStepException) as context:
+            cycle.create_release("0.1.3")
+
+        exception = context.exception
+        self.assertEqual(exception.failed_phase, "preflight")
+        self.assertEqual(exception.completed_phases, ())
+        self.assertIsInstance(exception.__cause__, ConditionFailedException)
+        proj.set_new_version.assert_not_called()
+        repo.index.add.assert_not_called()
+        repo.index.commit.assert_not_called()
+        repo.create_tag.assert_not_called()
+
+    def test_full_pipeline_reports_commit_created_when_tag_fails(self) -> None:
+        proj, repo = _create_mocks("0.1.2")
+        repo.is_dirty = MagicMock(return_value=False)
+        repo.tags = []
+        _set_config_paths(proj, repo)
+        repo.create_tag.side_effect = git.GitCommandError("tag", 128)
+        steps: list[Step] = [
+            PreconditionStep(),
+            UpdateVersionStep(),
+            CommitAndTagStep(),
+        ]
+
+        cycle = ReleaseCycle(proj, repo, steps)
+
+        with self.assertRaises(ReleaseStepException) as context:
+            cycle.create_release("1.2.3")
+
+        exception = context.exception
+        self.assertEqual(exception.failed_phase, "commit and tag")
+        self.assertEqual(exception.completed_phases, ("precondition", "update version"))
+        self.assertIn("Release commit was created", str(exception))
+        self.assertIn("completed phases: precondition, update version", str(exception))
+        cause = exception.__cause__
+        if cause is None:
+            self.fail("ReleaseStepException has no cause")
+        self.assertIsInstance(cause, ReleaseException)
+        self.assertIsInstance(cause.__cause__, git.GitCommandError)
+        proj.set_new_version.assert_called_once_with("1.2.3")
+
 
 class TestPreconditionStep(unittest.TestCase):
     def test_passes_if_repo_not_dirty(self) -> None:
@@ -215,6 +313,19 @@ class TestPreconditionStep(unittest.TestCase):
             with self.subTest(version=version):
                 step.execute(proj, repo, version)
 
+    def test_fails_if_release_tag_already_exists(self) -> None:
+        proj, repo = _create_mocks("0.1.2")
+        repo.is_dirty = MagicMock(return_value=False)
+        existing_tag = Mock()
+        existing_tag.name = "v0.1.3"
+        repo.tags = [existing_tag]
+
+        step = PreconditionStep()
+        with self.assertRaises(ConditionFailedException) as context:
+            step.execute(proj, repo, "0.1.3")
+
+        self.assertIn("Tag 'v0.1.3' already exists", str(context.exception))
+
 
 class TestUpdateVersionStep(unittest.TestCase):
     def test_sets_new_version(self) -> None:
@@ -273,6 +384,46 @@ class TestCommitAndTagStep(unittest.TestCase):
             ["example/project/pyproject.toml", "example/project/pkg/version.py"]
         )
 
+    def test_reports_created_commit_if_tag_creation_fails(self) -> None:
+        proj, repo = _create_mocks("1.2.3")
+        _set_config_paths(proj, repo)
+        repo.create_tag.side_effect = git.GitCommandError("tag", 128)
+
+        step = CommitAndTagStep()
+        with self.assertRaises(ReleaseException) as context:
+            step.execute(proj, repo, "1.2.3")
+
+        self.assertIn("Release commit was created", str(context.exception))
+        self.assertIn("tag 'v1.2.3' could not be created", str(context.exception))
+        self.assertIsInstance(context.exception.__cause__, git.GitCommandError)
+        repo.index.commit.assert_called_once_with("Release v1.2.3")
+
+    def test_reports_staged_changes_if_commit_fails(self) -> None:
+        proj, repo = _create_mocks("1.2.3")
+        _set_config_paths(proj, repo)
+        repo.index.commit.side_effect = git.GitCommandError("commit", 128)
+
+        step = CommitAndTagStep()
+        with self.assertRaises(ReleaseException) as context:
+            step.execute(proj, repo, "1.2.3")
+
+        self.assertIn("modified and staged", str(context.exception))
+        self.assertIn("creating the release commit failed", str(context.exception))
+        repo.create_tag.assert_not_called()
+
+    def test_reports_staging_failure_before_commit(self) -> None:
+        proj, repo = _create_mocks("1.2.3")
+        _set_config_paths(proj, repo)
+        repo.index.add.side_effect = git.GitCommandError("add", 128)
+
+        step = CommitAndTagStep()
+        with self.assertRaises(ReleaseException) as context:
+            step.execute(proj, repo, "1.2.3")
+
+        self.assertIn("modified, but staging them failed", str(context.exception))
+        repo.index.commit.assert_not_called()
+        repo.create_tag.assert_not_called()
+
 
 class TestSetNextVersionStep(unittest.TestCase):
     def test_sets_next_version_with_commit(self) -> None:
@@ -306,6 +457,44 @@ class TestSetNextVersionStep(unittest.TestCase):
             SetNextVersionStep("v0.2.0")
 
         self.assertIn("Invalid next version", str(context.exception))
+
+    def test_reports_written_next_version_if_commit_fails(self) -> None:
+        proj, repo = _create_mocks("0.0.1")
+        _set_config_paths(proj, repo)
+        repo.index.commit.side_effect = git.GitCommandError("commit", 128)
+
+        step = SetNextVersionStep("0.2.0")
+        with self.assertRaises(ReleaseException) as context:
+            step.execute(proj, repo, "0.1.3")
+
+        self.assertIn("Next version was written and staged", str(context.exception))
+        self.assertIn("next-iteration commit failed", str(context.exception))
+        proj.set_new_version.assert_called_once_with("0.2.0")
+
+    def test_reports_written_next_version_if_staging_fails(self) -> None:
+        proj, repo = _create_mocks("0.0.1")
+        _set_config_paths(proj, repo)
+        repo.index.add.side_effect = git.GitCommandError("add", 128)
+
+        step = SetNextVersionStep("0.2.0")
+        with self.assertRaises(ReleaseException) as context:
+            step.execute(proj, repo, "0.1.3")
+
+        self.assertIn("Next version was written", str(context.exception))
+        self.assertIn("staging them failed", str(context.exception))
+        proj.set_new_version.assert_called_once_with("0.2.0")
+        repo.index.commit.assert_not_called()
+
+
+class _NamedStep(Step):
+    def __init__(self, name: str, error: Exception | None = None) -> None:
+        self.phase_name = name
+        self.__error = error
+
+    def execute(self, proj: object, repo: object, new_version: str) -> None:
+        del proj, repo, new_version
+        if self.__error is not None:
+            raise self.__error
 
 
 def _create_mocks(version: str) -> tuple[MagicMock, MagicMock]:
